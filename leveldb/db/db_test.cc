@@ -2125,6 +2125,10 @@ class ModelDB : public DB {
     assert(false);  // Not implemented
     return Status::NotFound(key);
   }
+  Status Scan(const ReadOptions&, const Slice&, const Slice&, std::vector<std::pair<std::string, std::string>>*) override {
+    assert(false);  // Not implemented
+    return Status::NotSupported(Slice("Scan not implemented in ModelDB"));
+  }
   Iterator* NewIterator(const ReadOptions& options) override {
     if (options.snapshot == nullptr) {
       KVMap* saved = new KVMap;

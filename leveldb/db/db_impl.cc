@@ -1177,6 +1177,23 @@ Iterator* DBImpl::NewIterator(const ReadOptions& options) {
                        seed);
 }
 
+Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key, const Slice& end_key, std::vector<std::pair<std::string, std::string>>* result) {
+  // An inverted or empty range is not an error, it just gives no rows.
+  result->clear();
+  const Comparator* ucmp = user_comparator();
+  if (ucmp->Compare(start_key, end_key) >= 0) {
+    return Status::OK();
+  }
+
+  Iterator* it = NewIterator(options);
+  for (it->Seek(start_key); it->Valid() && ucmp->Compare(it->key(), end_key) < 0; it->Next()) {
+    result->push_back({it->key().ToString(), it->value().ToString()});
+  }
+  Status s = it->status();
+  delete it;
+  return s;
+}
+
 void DBImpl::RecordReadSample(Slice key) {
   MutexLock l(&mutex_);
   if (versions_->current()->RecordReadSample(key)) {
