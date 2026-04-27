@@ -52,6 +52,8 @@ class DBImpl : public DB {
   bool GetProperty(const Slice& property, std::string* value) override;
   void GetApproximateSizes(const Range* range, int n, uint64_t* sizes) override;
   void CompactRange(const Slice* begin, const Slice* end) override;
+  // added ForceFullCompaction API
+  Status ForceFullCompaction() override;
 
   // Extra methods (for testing) that are not in the public DB interface
 
@@ -92,17 +94,41 @@ class DBImpl : public DB {
   // Per level compaction stats.  stats_[level] stores the stats for
   // compactions that produced data for the specified "level".
   struct CompactionStats {
-    CompactionStats() : micros(0), bytes_read(0), bytes_written(0) {}
+    CompactionStats()
+        : micros(0),
+          bytes_read(0),
+          bytes_written(0),
+          executed(0),
+          input_files(0),
+          output_files(0),
+          memtable_flushes(0),
+          trivial_moves(0),
+          level_compactions(0) {}
+
+    void Reset() { *this = CompactionStats(); }
 
     void Add(const CompactionStats& c) {
       this->micros += c.micros;
       this->bytes_read += c.bytes_read;
       this->bytes_written += c.bytes_written;
+      this->executed += c.executed;
+      this->input_files += c.input_files;
+      this->output_files += c.output_files;
+      this->memtable_flushes += c.memtable_flushes;
+      this->trivial_moves += c.trivial_moves;
+      this->level_compactions += c.level_compactions;
     }
 
     int64_t micros;
     int64_t bytes_read;
     int64_t bytes_written;
+    // added stats
+    int64_t executed; // total compactions performed
+    int64_t input_files; // sum of input file counts across compactions
+    int64_t output_files; // sum of output file counts across compactions
+    int64_t memtable_flushes; // memtable -> Level 0 flushes
+    int64_t trivial_moves; // single-file moves to next level
+    int64_t level_compactions; // multi-file merge compactions
   };
 
   Iterator* NewInternalIterator(const ReadOptions&,
@@ -154,6 +180,12 @@ class DBImpl : public DB {
   Status FinishCompactionOutputFile(CompactionState* compact, Iterator* input);
   Status InstallCompactionResults(CompactionState* compact)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Helpers for ForceFullCompaction()
+  void UnblockForceFullCompaction() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void PrintFullCompactionStats(const CompactionStats& s,
+                                const int level_files[config::kNumLevels],
+                                const int64_t level_bytes[config::kNumLevels]);
 
   const Comparator* user_comparator() const {
     return internal_comparator_.user_comparator();
@@ -207,6 +239,12 @@ class DBImpl : public DB {
   Status bg_error_ GUARDED_BY(mutex_);
 
   CompactionStats stats_[config::kNumLevels] GUARDED_BY(mutex_);
+
+  // extra stuff for ForceFullCompaction
+  bool foreground_blocked_ GUARDED_BY(mutex_);
+  port::CondVar foreground_unblocked_signal_ GUARDED_BY(mutex_);
+  bool in_full_compaction_ GUARDED_BY(mutex_);
+  CompactionStats full_compaction_stats_ GUARDED_BY(mutex_);
 };
 
 // Sanitize db options.  The caller should delete result.info_log if

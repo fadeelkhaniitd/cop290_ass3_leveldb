@@ -2176,6 +2176,10 @@ class ModelDB : public DB {
     }
   }
   void CompactRange(const Slice* start, const Slice* end) override {}
+  Status ForceFullCompaction() override {
+    assert(false);  // Not implemented
+    return Status::NotSupported( Slice("ForceFullCompaction not implemented in ModelDB"));
+  }
 
  private:
   class ModelIter : public Iterator {

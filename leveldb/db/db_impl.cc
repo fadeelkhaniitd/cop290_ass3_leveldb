@@ -147,7 +147,11 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname)
       background_compaction_scheduled_(false),
       manual_compaction_(nullptr),
       versions_(new VersionSet(dbname_, &options_, table_cache_,
-                               &internal_comparator_)) {}
+                               &internal_comparator_)),
+      foreground_blocked_(false),
+      foreground_unblocked_signal_(&mutex_),
+      in_full_compaction_(false),
+      full_compaction_stats_() {}
 
 DBImpl::~DBImpl() {
   // Wait for background work to finish.
@@ -543,6 +547,17 @@ Status DBImpl::WriteLevel0Table(MemTable* mem, VersionEdit* edit,
   stats.micros = env_->NowMicros() - start_micros;
   stats.bytes_written = meta.file_size;
   stats_[level].Add(stats);
+
+  if (in_full_compaction_) {
+    CompactionStats full;
+    full.micros = stats.micros;
+    full.bytes_written = stats.bytes_written;
+    full.executed = 1;
+    full.input_files = 0;  // memtable, not an SSTable
+    full.output_files = (meta.file_size > 0 ? 1 : 0);
+    full.memtable_flushes = 1;
+    full_compaction_stats_.Add(full);
+  }
   return s;
 }
 
@@ -594,6 +609,136 @@ void DBImpl::CompactRange(const Slice* begin, const Slice* end) {
   for (int level = 0; level < max_level_with_files; level++) {
     TEST_CompactRange(level, begin, end);
   }
+}
+
+void DBImpl::UnblockForceFullCompaction() {
+  mutex_.AssertHeld();
+  foreground_blocked_ = false;
+  in_full_compaction_ = false;
+  foreground_unblocked_signal_.SignalAll();
+  if (!writers_.empty()) {
+    writers_.front()->cv.Signal();
+  }
+}
+
+void DBImpl::PrintFullCompactionStats(const CompactionStats& s, const int level_files[config::kNumLevels], const int64_t level_bytes[config::kNumLevels]) {
+  std::printf("ForceFullCompaction summary:\n");
+  std::printf("  compactions=%lld (flush=%lld, move=%lld, merge=%lld)\n", (long long)s.executed, (long long)s.memtable_flushes, (long long)s.trivial_moves, (long long)s.level_compactions);
+  std::printf("  input_files=%lld  output_files=%lld\n", (long long)s.input_files, (long long)s.output_files);
+  std::printf("  bytes_read=%lld  bytes_written=%lld  micros=%lld\n", (long long)s.bytes_read, (long long)s.bytes_written, (long long)s.micros);
+  for (int l = 0; l < config::kNumLevels; l++) {
+    std::printf("  L%d: %d files, %lld bytes\n", l, level_files[l], (long long)level_bytes[l]);
+  }
+  std::fflush(stdout);
+}
+
+Status DBImpl::ForceFullCompaction() {
+  CompactionStats final_stats;
+  int level_files[config::kNumLevels] = {};
+  int64_t level_bytes[config::kNumLevels] = {};
+  Status final_status;
+  bool reached_print = false;
+
+  {
+    Writer w(&mutex_);
+    w.batch = nullptr;
+    w.sync = false;
+    w.done = false;
+
+    MutexLock l(&mutex_);
+
+    while (in_full_compaction_) {
+      foreground_unblocked_signal_.Wait();
+    }
+    full_compaction_stats_.Reset();
+    in_full_compaction_ = true;
+
+    writers_.push_back(&w);
+    while (!w.done && &w != writers_.front()) {
+      w.cv.Wait();
+    }
+    if (w.done) {
+      final_status = w.status;
+      UnblockForceFullCompaction();
+      return final_status;
+    }
+
+    foreground_blocked_ = true;
+    Status status = MakeRoomForWrite(true);
+
+    assert(!writers_.empty() && writers_.front() == &w);
+    writers_.pop_front();
+
+    if (!status.ok()) {
+      UnblockForceFullCompaction();
+      return status;
+    }
+
+    while ((imm_ != nullptr || background_compaction_scheduled_) && bg_error_.ok() && !shutting_down_.load(std::memory_order_acquire)) {
+      background_work_finished_signal_.Wait();
+    }
+
+    if (!bg_error_.ok()) {
+      Status s = bg_error_;
+      UnblockForceFullCompaction();
+      return s;
+    }
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      UnblockForceFullCompaction();
+      return Status::IOError(Slice("DB is shutting down"));
+    }
+
+    for (int level = 0; level + 1 < config::kNumLevels; ++level) {
+      if (versions_->NumLevelFiles(level) == 0) continue;
+
+      bool has_deeper = false;
+      for (int d = level + 1; d < config::kNumLevels; ++d) {
+        if (versions_->NumLevelFiles(d) > 0) {
+          has_deeper = true;
+          break;
+        }
+      }
+      if (!has_deeper) break;
+
+      ManualCompaction m;
+      m.level = level;
+      m.done = false;
+      m.begin = nullptr;
+      m.end = nullptr;
+      while (!m.done && bg_error_.ok() && !shutting_down_.load(std::memory_order_acquire)) {
+        if (manual_compaction_ == nullptr) {
+          manual_compaction_ = &m;
+          MaybeScheduleCompaction();
+        } else {
+          background_work_finished_signal_.Wait();
+        }
+      }
+      while (background_compaction_scheduled_) {
+        background_work_finished_signal_.Wait();
+      }
+      if (manual_compaction_ == &m) {
+        manual_compaction_ = nullptr;
+      }
+      if (!bg_error_.ok() || shutting_down_.load(std::memory_order_acquire)) {
+        break;
+      }
+    }
+
+    final_stats = full_compaction_stats_;
+    for (int i = 0; i < config::kNumLevels; ++i) {
+      level_files[i] = versions_->NumLevelFiles(i);
+      level_bytes[i] = versions_->NumLevelBytes(i);
+    }
+    final_status = bg_error_;
+    reached_print = true;
+
+    UnblockForceFullCompaction();
+  }
+
+  if (reached_print) {
+    PrintFullCompactionStats(final_stats, level_files, level_bytes);
+  }
+  return final_status;
 }
 
 void DBImpl::TEST_CompactRange(int level, const Slice* begin,
@@ -751,6 +896,17 @@ void DBImpl::BackgroundCompaction() {
         static_cast<unsigned long long>(f->number), c->level() + 1,
         static_cast<unsigned long long>(f->file_size),
         status.ToString().c_str(), versions_->LevelSummary(&tmp));
+
+    if (status.ok() && in_full_compaction_) {
+      CompactionStats full;
+      full.bytes_read = f->file_size;
+      full.bytes_written = f->file_size;
+      full.executed = 1;
+      full.input_files = 1;
+      full.output_files = 1;
+      full.trivial_moves = 1;
+      full_compaction_stats_.Add(full);
+    }
   } else {
     CompactionState* compact = new CompactionState(c);
     status = DoCompactionWork(compact);
@@ -1045,11 +1201,24 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   mutex_.Lock();
   stats_[compact->compaction->level() + 1].Add(stats);
 
+  const int input_files_total = compact->compaction->num_input_files(0) + compact->compaction->num_input_files(1);
+  const int output_files_total = static_cast<int>(compact->outputs.size());
+
   if (status.ok()) {
     status = InstallCompactionResults(compact);
   }
   if (!status.ok()) {
     RecordBackgroundError(status);
+  } else if (in_full_compaction_) {
+    CompactionStats full;
+    full.micros = stats.micros;
+    full.bytes_read = stats.bytes_read;
+    full.bytes_written = stats.bytes_written;
+    full.executed = 1;
+    full.input_files = input_files_total;
+    full.output_files = output_files_total;
+    full.level_compactions = 1;
+    full_compaction_stats_.Add(full);
   }
   VersionSet::LevelSummaryStorage tmp;
   Log(options_.info_log, "compacted to: %s", versions_->LevelSummary(&tmp));
@@ -1084,6 +1253,10 @@ Iterator* DBImpl::NewInternalIterator(const ReadOptions& options,
                                       SequenceNumber* latest_snapshot,
                                       uint32_t* seed) {
   mutex_.Lock();
+  // Block until any in-progress ForceFullCompaction releases the barrier.
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   *latest_snapshot = versions_->LastSequence();
 
   // Collect together all needed child iterators
@@ -1122,6 +1295,9 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
                    std::string* value) {
   Status s;
   MutexLock l(&mutex_);
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   SequenceNumber snapshot;
   if (options.snapshot != nullptr) {
     snapshot =
@@ -1196,6 +1372,9 @@ Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key, const Sl
 
 void DBImpl::RecordReadSample(Slice key) {
   MutexLock l(&mutex_);
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   if (versions_->current()->RecordReadSample(key)) {
     MaybeScheduleCompaction();
   }
@@ -1203,6 +1382,9 @@ void DBImpl::RecordReadSample(Slice key) {
 
 const Snapshot* DBImpl::GetSnapshot() {
   MutexLock l(&mutex_);
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   return snapshots_.New(versions_->LastSequence());
 }
 
@@ -1256,6 +1438,9 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   w.done = false;
 
   MutexLock l(&mutex_);
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   writers_.push_back(&w);
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
@@ -1454,6 +1639,9 @@ bool DBImpl::GetProperty(const Slice& property, std::string* value) {
   value->clear();
 
   MutexLock l(&mutex_);
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   Slice in = property;
   Slice prefix("leveldb.");
   if (!in.starts_with(prefix)) return false;
@@ -1515,6 +1703,9 @@ bool DBImpl::GetProperty(const Slice& property, std::string* value) {
 void DBImpl::GetApproximateSizes(const Range* range, int n, uint64_t* sizes) {
   // TODO(opt): better implementation
   MutexLock l(&mutex_);
+  while (foreground_blocked_) {
+    foreground_unblocked_signal_.Wait();
+  }
   Version* v = versions_->current();
   v->Ref();
 
