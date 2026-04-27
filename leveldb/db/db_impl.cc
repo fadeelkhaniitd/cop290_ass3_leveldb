@@ -1220,6 +1220,35 @@ Status DBImpl::Delete(const WriteOptions& options, const Slice& key) {
   return DB::Delete(options, key);
 }
 
+Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key, const Slice& end_key) {
+  // An inverted or empty range is not an error, nothing to do.
+  const Comparator* ucmp = user_comparator();
+  if (ucmp->Compare(start_key, end_key) >= 0) {
+    return Status::OK();
+  }
+
+  ReadOptions ro;
+  ro.snapshot = GetSnapshot();
+  Iterator* it = NewIterator(ro);
+
+  WriteBatch batch;
+  for (it->Seek(start_key); it->Valid() && ucmp->Compare(it->key(), end_key) < 0; it->Next()) {
+    batch.Delete(it->key());
+  }
+
+  Status s = it->status();
+  delete it;
+  ReleaseSnapshot(ro.snapshot);
+  if (!s.ok()) return s;
+
+  // if empty, skip
+  if (WriteBatchInternal::Count(&batch) == 0) {
+    return Status::OK();
+  }
+  
+  return Write(options, &batch);
+}
+
 Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   Writer w(&mutex_);
   w.batch = updates;

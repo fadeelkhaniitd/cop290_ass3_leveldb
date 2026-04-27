@@ -2120,6 +2120,10 @@ class ModelDB : public DB {
   Status Delete(const WriteOptions& o, const Slice& key) override {
     return DB::Delete(o, key);
   }
+  Status DeleteRange(const WriteOptions&, const Slice&, const Slice&) override {
+    assert(false);  // Not implemented
+    return Status::NotSupported(Slice("DeleteRange not implemented in ModelDB"));
+  }
   Status Get(const ReadOptions& options, const Slice& key,
              std::string* value) override {
     assert(false);  // Not implemented
